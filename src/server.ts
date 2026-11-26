@@ -44,31 +44,80 @@ function isH3SwallowedErrorBody(body: string): boolean {
   }
 }
 
+const CANONICAL_HOST = "parkwoodproperties.ae";
+const REDIRECT_HOSTS = new Set([CANONICAL_HOST, `www.${CANONICAL_HOST}`]);
+
+function getEffectiveProtocol(request: Request, url: URL): string {
+  const forwardedProto = request.headers
+    .get("x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (forwardedProto === "http" || forwardedProto === "https") {
+    return forwardedProto;
+  }
+
+  const cfVisitor = request.headers.get("cf-visitor");
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(cfVisitor) as { scheme?: unknown };
+      if (parsed.scheme === "http" || parsed.scheme === "https") {
+        return parsed.scheme;
+      }
+    } catch {
+      // Ignore malformed cf-visitor header
+    }
+  }
+
+  return url.protocol.replace(":", "").toLowerCase();
+}
+
+function getEffectiveHost(request: Request, url: URL): string {
+  const rawHost =
+    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
+    request.headers.get("host")?.trim() ||
+    url.hostname;
+  return rawHost.replace(/:\d+$/, "").toLowerCase();
+}
+
 function getCanonicalRedirect(request: Request): Response | null {
   if (request.method !== "GET" && request.method !== "HEAD") return null;
 
   const url = new URL(request.url);
+  const host = getEffectiveHost(request, url);
+  const proto = getEffectiveProtocol(request, url);
+  const isProductionDomain = REDIRECT_HOSTS.has(host);
+
   let shouldRedirect = false;
 
-  // Redirect www.parkwoodproperties.ae -> parkwoodproperties.ae (301 permanent)
-  if (url.hostname === "www.parkwoodproperties.ae") {
-    url.hostname = "parkwoodproperties.ae";
+  // Enforce single-hop HTTPS + non-www canonical host for parkwoodproperties.ae and www.parkwoodproperties.ae
+  if (isProductionDomain && (host !== CANONICAL_HOST || proto !== "https")) {
     url.protocol = "https:";
+    url.hostname = CANONICAL_HOST;
+    url.port = "";
     shouldRedirect = true;
   }
 
-  // Permanently redirect non-root trailing slashes (/about/ -> /about) instead of 307
+  // Permanently strip non-root trailing slashes (/about/ -> /about) in the same hop
   if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
     url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+    if (isProductionDomain) {
+      url.protocol = "https:";
+      url.hostname = CANONICAL_HOST;
+      url.port = "";
+    }
     shouldRedirect = true;
   }
 
   if (!shouldRedirect) return null;
 
+  // For local/dev hosts, keep relative Location path+query; for production domain, emit full canonical URL
+  const location = isProductionDomain ? url.toString() : `${url.pathname}${url.search}`;
+
   return new Response(null, {
     status: 301,
     headers: {
-      location: url.toString(),
+      location,
       "cache-control": "public, max-age=3600",
     },
   });
@@ -85,9 +134,23 @@ export default {
       const normalized = await normalizeCatastrophicSsrResponse(response);
 
       const url = new URL(request.url);
+      const headers = new Headers(normalized.headers);
+      let headersModified = false;
+
       if (url.pathname === "/__forms.html") {
-        const headers = new Headers(normalized.headers);
         headers.set("x-robots-tag", "noindex, nofollow");
+        headersModified = true;
+      }
+
+      // Enable HSTS ONLY after verifying valid SSL certificates on BOTH parkwoodproperties.ae and www.parkwoodproperties.ae:
+      // const host = getEffectiveHost(request, url);
+      // const proto = getEffectiveProtocol(request, url);
+      // if (host === CANONICAL_HOST && proto === "https") {
+      //   headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+      //   headersModified = true;
+      // }
+
+      if (headersModified) {
         return new Response(normalized.body, {
           status: normalized.status,
           statusText: normalized.statusText,
